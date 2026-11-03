@@ -12,6 +12,7 @@ fast_limo:
       world: map
       body: base_link
       tf_pub: true
+      tf_frequency: 20.0  # [Hz]; set to 0.0 to disable TF publication
 
     num_threads: 20 # OpenMP threads (will be equal to $(nproc) if it is set higher)
 

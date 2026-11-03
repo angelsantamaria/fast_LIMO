@@ -35,6 +35,7 @@ namespace ros2wrap {
             std::string body_frame;
 
             bool publish_tf;
+            double tf_frequency_hz_ = 500.0;
             std::atomic<bool> restart_requested{false};
             std::atomic<bool> startup_failed{false};
 
@@ -70,8 +71,12 @@ namespace ros2wrap {
             rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr map_bb_pub;
             rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr match_points_pub;
 
-                // TF 
+                // TF
             std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+            rclcpp::TimerBase::SharedPtr tf_timer_;
+            std::mutex tf_mutex_;
+            geometry_msgs::msg::TransformStamped latest_tf_;
+            bool latest_tf_valid_ = false;
 
         // FUNCTIONS
 
@@ -114,6 +119,24 @@ namespace ros2wrap {
 
                     rclcpp::Parameter tf_pub = this->get_parameter("frames.tf_pub");
                     this->publish_tf = tf_pub.as_bool();
+                    const double default_tf_frequency_hz = 500.0;
+                    if (!this->has_parameter("tf_frequency")) {
+                        this->declare_parameter("tf_frequency", default_tf_frequency_hz);
+                    }
+                    if (this->has_parameter("frames.tf_frequency")) {
+                        tf_frequency_hz_ = this->get_parameter("frames.tf_frequency").as_double();
+                    } else {
+                        tf_frequency_hz_ = this->get_parameter("tf_frequency").as_double();
+                    }
+                    if (!std::isfinite(tf_frequency_hz_) || tf_frequency_hz_ < 0.0) {
+                        throw std::runtime_error("Invalid TF publish frequency");
+                    }
+                    if (this->publish_tf && tf_frequency_hz_ > 0.0) {
+                        tf_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / tf_frequency_hz_),
+                            [this]() {
+                                this->publishLatestTF();
+                            });
+                    }
 
                     // Define two callback groups (ensure parallel execution of lidar_callback & imu_callback)
                     rclcpp::SubscriptionOptions lidar_opt, imu_opt;
@@ -326,9 +349,10 @@ namespace ros2wrap {
                 this->state_pub->publish(state_msg);
                 this->body_pub->publish(body_msg);
 
-                // TF broadcasting
-                if(this->publish_tf)
-                    this->broadcastTF(loc.getWorldState(), world_frame, body_frame, false);
+                // Keep the latest TF transform for the dedicated broadcaster timer.
+                if (this->publish_tf) {
+                    this->updateLatestTF(loc.getWorldState(), world_frame, body_frame, false);
+                }
             }
 
         /* ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////// 
@@ -536,7 +560,7 @@ namespace ros2wrap {
                 }
             }
 
-            void broadcastTF(const fast_limo::State& in, std::string parent_name, std::string child_name, bool now){
+            void updateLatestTF(const fast_limo::State& in, std::string parent_name, std::string child_name, bool now){
 
                 geometry_msgs::msg::TransformStamped tf_msg;
                 tf_msg.header.stamp    = (now) ? this->get_clock()->now() : rclcpp::Time(static_cast<int64_t>(in.time * 1e9));
@@ -557,7 +581,20 @@ namespace ros2wrap {
                 tf_msg.transform.rotation.z = quat.z();
                 tf_msg.transform.rotation.w = quat.w();
 
-                // Broadcast
+                std::lock_guard<std::mutex> lock(tf_mutex_);
+                latest_tf_ = tf_msg;
+                latest_tf_valid_ = true;
+            }
+
+            void publishLatestTF(){
+                geometry_msgs::msg::TransformStamped tf_msg;
+                {
+                    std::lock_guard<std::mutex> lock(tf_mutex_);
+                    if (!publish_tf || !latest_tf_valid_) {
+                        return;
+                    }
+                    tf_msg = latest_tf_;
+                }
                 tf_broadcaster_->sendTransform(tf_msg);
             }
 
