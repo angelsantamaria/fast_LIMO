@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <cstdlib>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 
 namespace ros2wrap {
 
@@ -52,6 +53,8 @@ namespace ros2wrap {
             bool end_of_sweep_ = false;
             double last_input_imu_stamp_ = 0.0;
             rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr health_pub_;
+            rclcpp::Publisher<std_msgs::msg::String>::SharedPtr health_status_pub_;
+            bool was_healthy_ = false;
             rclcpp::TimerBase::SharedPtr health_timer_;
 
                 // subscribers
@@ -168,11 +171,17 @@ namespace ros2wrap {
                     // Initialize Localizer
                     LOC.init(config);
                     health_pub_ = create_publisher<std_msgs::msg::Bool>("fast_limo/localization_healthy", 1);
+                    health_status_pub_ = create_publisher<std_msgs::msg::String>("fast_limo/localization_status", 1);
                     health_timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {
                         std_msgs::msg::Bool health;
+                        std_msgs::msg::String status;
                         validate_startup();
-                        health.data = output_ready();
+                        health.data = output_ready(&status.data);
                         health_pub_->publish(health);
+                        health_status_pub_->publish(status);
+                        if (was_healthy_ && !health.data)
+                            RCLCPP_WARN(get_logger(), "Localization health lost: %s", status.data.c_str());
+                        was_healthy_ = health.data;
                         if (startup_failed) rclcpp::shutdown();
                     });
                 }
@@ -214,10 +223,14 @@ namespace ros2wrap {
                 }
             }
 
-            bool output_ready() {
-                if (startup_failed || (validation_enabled_ && !validated_)) return false;
+            bool output_ready(std::string* reason = nullptr) {
+                if (startup_failed || (validation_enabled_ && !validated_)) {
+                    if (reason) *reason = startup_failed ? "Stationary startup validation failed" :
+                        "Stationary startup validation incomplete";
+                    return false;
+                }
                 return output_gate_.ready(fast_limo::Localizer::getInstance().is_calibrated(),
-                                          get_clock()->now().seconds(), steady_seconds());
+                                          get_clock()->now().seconds(), steady_seconds(), reason);
             }
 
             void lidar_callback(const sensor_msgs::msg::PointCloud2 & msg) {
@@ -256,10 +269,10 @@ namespace ros2wrap {
                 const bool corrected = loc.updatePointCloud(pc_, rclcpp::Time(msg.header.stamp).seconds());
                 output_gate_.record(corrected, loc.get_scan_stamp(), steady_seconds());
                 validate_startup();
-                if (!output_ready()) {
+                std::string health_reason;
+                if (!output_ready(&health_reason)) {
                     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000,
-                        "Localization output withheld: waiting for calibrated IMU and 3 consecutive "
-                        "LiDAR corrections (>=6 matches), with timestamps within 0.5 s");
+                        "Localization output withheld: %s", health_reason.c_str());
                     return;
                 }
 
@@ -329,7 +342,7 @@ namespace ros2wrap {
                 if (!std::isfinite(imu.stamp) || imu.stamp <= last_input_imu_stamp_ ||
                     age < -0.05 || age > fast_limo::OutputGate::timeout ||
                     !imu.lin_accel.allFinite() || !imu.ang_vel.allFinite()) {
-                    output_gate_.record(false, 0.0, steady_seconds());
+                    output_gate_.reject_input("Invalid, stale or non-increasing IMU input");
                     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000,
                         "Rejecting invalid, stale or non-increasing IMU input; localization withheld");
                     return;

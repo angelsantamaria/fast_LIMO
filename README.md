@@ -256,6 +256,24 @@ Here, the configuration file for `Fast-LIMO` is explained. _Note that some param
 | iKFoM/Mapping/Octree/downsampling            | - | Whether to downsample the octree. |
 | iKFoM/covariance                | m^2 | Covariance of IMU measurements. |
 
+## Localization health
+
+`fast_limo/localization_healthy` is an estimator validity signal, not a comparison
+against Gazebo ground truth. It requires calibrated IMU input and three consecutive
+successful LiDAR corrections with at least six matches and finite corrected
+position, velocity and orientation. Correction timestamps must advance, be no more
+than 0.5 ROS seconds old (or 0.05 seconds ahead), and the last successful correction
+must have arrived within 0.5 wall seconds. Invalid/stale/non-increasing IMU data,
+a failed correction or a freshness timeout closes the gate; recovery requires
+three consecutive corrections again. A slow or paused simulator can therefore
+trip the wall-clock watchdog.
+
+`fast_limo/localization_status` reports the current reason, including correction
+count, input rejection or measured ROS/wall-clock age. Logs report health loss
+and the specific reason instead of always describing startup calibration.
+The ground-truth simulation navigation profile monitors Gazebo odometry separately;
+hardware and bag profiles use this estimator health signal.
+
 ## References
 This project relies upon [HKU-Mars](https://github.com/hku-mars)' open-source _C++_ library:
-- Iterative Kalman Filters on Manifolds ([IKFoM](include/IKFoM/)) 
+- Iterative Kalman Filters on Manifolds ([IKFoM](include/IKFoM/))
