@@ -56,6 +56,7 @@ namespace ros2wrap {
             rclcpp::Publisher<std_msgs::msg::String>::SharedPtr health_status_pub_;
             bool was_healthy_ = false;
             rclcpp::TimerBase::SharedPtr health_timer_;
+            rclcpp::TimerBase::SharedPtr diagnostics_timer_;
 
                 // subscribers
             rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_sub_;
@@ -170,6 +171,11 @@ namespace ros2wrap {
 
                     // Initialize Localizer
                     LOC.init(config);
+                    if (config.verbose) {
+                        diagnostics_timer_ = create_wall_timer(std::chrono::seconds(1), []() {
+                            fast_limo::Localizer::getInstance().reportDiagnostics();
+                        }, lidar_opt.callback_group);
+                    }
                     health_pub_ = create_publisher<std_msgs::msg::Bool>("fast_limo/localization_healthy", 1);
                     health_status_pub_ = create_publisher<std_msgs::msg::String>("fast_limo/localization_status", 1);
                     health_timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {
@@ -195,6 +201,23 @@ namespace ros2wrap {
             static double steady_seconds() {
                 return std::chrono::duration<double>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
+            }
+
+            static bool has_subscribers(const rclcpp::PublisherBase& publisher) {
+                return publisher.get_subscription_count() > 0 ||
+                    publisher.get_intra_process_subscription_count() > 0;
+            }
+
+            static void publish_cloud_if_subscribed(
+                const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& publisher,
+                const pcl::PointCloud<PointType>& cloud, const rclcpp::Time& stamp,
+                const std::string& frame) {
+                if (!has_subscribers(*publisher)) return;
+                sensor_msgs::msg::PointCloud2 message;
+                pcl::toROSMsg(cloud, message);
+                message.header.stamp = stamp;
+                message.header.frame_id = frame;
+                publisher->publish(message);
             }
 
             void validate_startup() {
@@ -276,43 +299,15 @@ namespace ros2wrap {
                     return;
                 }
 
-                // Publish output pointcloud
-                sensor_msgs::msg::PointCloud2 pc_ros;
-                pcl::toROSMsg(*loc.get_pointcloud(), pc_ros);
-                pc_ros.header.stamp = rclcpp::Time(static_cast<int64_t>(loc.get_scan_stamp() * 1e9));
-                pc_ros.header.frame_id = this->world_frame;
-                this->pc_pub->publish(pc_ros);
-
-                // Publish debugging pointclouds
-                sensor_msgs::msg::PointCloud2 orig_msg;
-                pcl::toROSMsg(*loc.get_orig_pointcloud(), orig_msg);
-                orig_msg.header.stamp = pc_ros.header.stamp;
-                orig_msg.header.frame_id = this->body_frame;
-                this->orig_pub->publish(orig_msg);
-
-                sensor_msgs::msg::PointCloud2 deskewed_msg;
-                pcl::toROSMsg(*loc.get_deskewed_pointcloud(), deskewed_msg);
-                deskewed_msg.header.stamp = pc_ros.header.stamp;
-                deskewed_msg.header.frame_id = this->world_frame;
-                this->desk_pub->publish(deskewed_msg);
-
-                sensor_msgs::msg::PointCloud2 match_msg;
-                pcl::toROSMsg(*loc.get_pc2match_pointcloud(), match_msg);
-                match_msg.header.stamp = pc_ros.header.stamp;
-                match_msg.header.frame_id = this->body_frame;
-                this->match_pub->publish(match_msg);
-
-                sensor_msgs::msg::PointCloud2 finalraw_msg;
-                pcl::toROSMsg(*loc.get_finalraw_pointcloud(), finalraw_msg);
-                finalraw_msg.header.stamp = pc_ros.header.stamp;
-                finalraw_msg.header.frame_id = this->world_frame;
-                this->finalraw_pub->publish(finalraw_msg);
-
-                // Visualize current matches
-                visualization_msgs::msg::MarkerArray match_markers = this->getMatchesMarker(loc.get_matches(), 
-                                                                                        this->world_frame
-                                                                                        );
-                this->match_points_pub->publish(match_markers);
+                const auto stamp = rclcpp::Time(static_cast<int64_t>(loc.get_scan_stamp() * 1e9));
+                publish_cloud_if_subscribed(pc_pub, *loc.get_pointcloud(), stamp, world_frame);
+                publish_cloud_if_subscribed(orig_pub, *loc.get_orig_pointcloud(), stamp, body_frame);
+                publish_cloud_if_subscribed(desk_pub, *loc.get_deskewed_pointcloud(), stamp, world_frame);
+                publish_cloud_if_subscribed(match_pub, *loc.get_pc2match_pointcloud(), stamp, body_frame);
+                publish_cloud_if_subscribed(finalraw_pub, *loc.get_finalraw_pointcloud(), stamp, world_frame);
+                if (has_subscribers(*match_points_pub)) {
+                    match_points_pub->publish(getMatchesMarker(loc.get_matches(), world_frame));
+                }
             }
 
             void imu_callback(const sensor_msgs::msg::Imu & msg) {

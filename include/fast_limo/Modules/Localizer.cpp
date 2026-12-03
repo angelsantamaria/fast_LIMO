@@ -97,14 +97,13 @@
             // Calibration time
             this->imu_calib_time_ = config.imu_calib_time;
 
-            // CPU info
-            this->getCPUinfo();
-
-            // Set up buffer capacities
-            this->imu_rates.set_capacity(1000);
-            this->lidar_rates.set_capacity(1000);
-            this->cpu_times.set_capacity(1000);
-            this->cpu_percents.set_capacity(1000);
+            if (config.verbose) {
+                this->getCPUinfo();
+                this->imu_rates.set_capacity(1000);
+                this->lidar_rates.set_capacity(1000);
+                this->cpu_times.set_capacity(1000);
+                this->cpu_percents.set_capacity(1000);
+            }
 
             // Fill CPU stats
             this->cpu_time = 0.0f;
@@ -249,7 +248,8 @@
         bool Localizer::updatePointCloud(pcl::PointCloud<PointType>::Ptr& raw_pc, double time_stamp){
 
             bool corrected = false;
-            auto start_time = std::chrono::system_clock::now();
+            const auto start_time = this->config.verbose ? std::chrono::steady_clock::now() :
+                std::chrono::steady_clock::time_point{};
 
             if(raw_pc->points.size() < 1){
                 std::cout << "FAST_LIMO::Raw PointCloud is empty!\n";
@@ -407,21 +407,13 @@
             }else
                 std::cout << "-------------- FAST_LIMO::NULL ITERATION --------------\n";
 
-            auto end_time = std::chrono::system_clock::now();
-            elapsed_time = end_time - start_time;
-
-            // fill stats
-            if(this->prev_scan_stamp > 0.0) this->lidar_rates.push_front( 1. / (this->scan_stamp - this->prev_scan_stamp) );
-            if(calibrating > 0) this->cpu_times.push_front(elapsed_time.count());
-            else{
-                this->cpu_times.push_front(0.0);
-                calibrating++;
+            if (this->config.verbose) {
+                if (this->prev_scan_stamp > 0.0 && this->scan_stamp > this->prev_scan_stamp) {
+                    this->lidar_rates.push_front(1.0 / (this->scan_stamp - this->prev_scan_stamp));
+                }
+                const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start_time;
+                this->cpu_times.push_front(this->cpu_times.empty() ? 0.0 : elapsed.count());
             }
-            // if(calibrating < UCHAR_MAX) calibrating++;
-
-            // debug thread
-            this->debug_thread = std::thread( &Localizer::debugVerbose, this );
-            this->debug_thread.detach();
 
             this->prev_scan_stamp = this->scan_stamp;
             return corrected;
@@ -445,7 +437,11 @@
             if(this->first_imu_stamp == 0.0)
                 this->first_imu_stamp = imu.stamp;
 
-            this->imu_rates.push_front( 1./imu.dt );
+            if (this->config.verbose) {
+                std::lock_guard<std::mutex> lock(this->mtx_imu_stats);
+                this->imu_elapsed = imu.stamp - this->first_imu_stamp;
+                if (imu.dt > 0.0) this->imu_rates.push_front(1.0 / imu.dt);
+            }
 
             // IMU calibration procedure - do only while the robot is in stand still!
             if (not this->imu_calibrated_) {
@@ -1041,15 +1037,24 @@
             fclose(file);
         }
 
-        void Localizer::debugVerbose(){
+        void Localizer::reportDiagnostics(){
+            if (!this->config.verbose || this->cpu_times.empty()) return;
 
             // Average computation time
             double avg_comp_time =
                 std::accumulate(this->cpu_times.begin(), this->cpu_times.end(), 0.0) / this->cpu_times.size();
 
             // Average sensor rates
-            double avg_imu_rate = (this->imu_rates.size() > 0) ?
-                std::accumulate(this->imu_rates.begin(), this->imu_rates.end(), 0.0) / this->imu_rates.size() : 0.0;
+            double elapsed;
+            double avg_imu_rate = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(this->mtx_imu_stats);
+                elapsed = this->imu_elapsed;
+                if (!this->imu_rates.empty()) {
+                    avg_imu_rate = std::accumulate(this->imu_rates.begin(), this->imu_rates.end(), 0.0) /
+                        this->imu_rates.size();
+                }
+            }
             double avg_lidar_rate = (this->lidar_rates.size() > 0) ?
                 std::accumulate(this->lidar_rates.begin(), this->lidar_rates.end(), 0.0) / this->lidar_rates.size() : 0.0;
 
@@ -1095,8 +1100,6 @@
 
             // ------------------------------------- PRINT OUT -------------------------------------
 
-            if(this->config.verbose){
-
             printf("\033[2J\033[1;1H");
             std::cout << std::endl
                         << "+-------------------------------------------------------------------+" << std::endl;
@@ -1108,7 +1111,7 @@
             std::string asc_time = std::asctime(std::localtime(&curr_time)); asc_time.pop_back();
             std::cout << "| " << std::left << asc_time;
             std::cout << std::right << std::setfill(' ') << std::setw(42)
-                << "Elapsed Time: " + to_string_with_precision(this->imu_stamp - this->first_imu_stamp, 2) + " seconds "
+                << "Elapsed Time: " + to_string_with_precision(elapsed, 2) + " seconds "
                 << "|" << std::endl;
 
             if ( !this->cpu_type.empty() ) {
@@ -1146,7 +1149,9 @@
 
             std::cout << "|===================================================================|" << std::endl;
 
-            State final_state = this->getWorldState();
+            // This timer shares the LiDAR callback group, so use the last corrected state.
+            State final_state = this->state;
+            final_state.v = final_state.q.toRotationMatrix().transpose() * final_state.v;
 
             std::cout << "| " << std::left << std::setfill(' ') << std::setw(66)
                 << "Position     {W}  [xyz] :: " + to_string_with_precision(final_state.p(0), 4) + " "
@@ -1259,8 +1264,6 @@
                 << "|" << std::endl;
 
             std::cout << "+-------------------------------------------------------------------+" << std::endl;
-
-            }//end if(config.verbose)
 
             // Overwrite CPU stats
             this->mtx_cpu_stats.lock();

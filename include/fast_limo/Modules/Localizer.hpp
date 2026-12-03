@@ -111,17 +111,13 @@ class fast_limo::Localizer {
       Z-yaw o-----------> X-roll
         */
 
-        // Debugging
-        unsigned char calibrating = 0;
-
-            // Threads
-        std::thread debug_thread;
-
-            // Buffers
+        // Diagnostics. The LiDAR callback and diagnostics timer are serialized.
         boost::circular_buffer<double> cpu_times;
-        boost::circular_buffer<double> imu_rates;
         boost::circular_buffer<double> lidar_rates;
         boost::circular_buffer<double> cpu_percents;
+        std::mutex mtx_imu_stats;
+        boost::circular_buffer<double> imu_rates;
+        double imu_elapsed = 0.0;
 
             // CPU specs
         std::string cpu_type;
@@ -137,7 +133,6 @@ class fast_limo::Localizer {
         float ram_usage;
 
             // Other
-        std::chrono::duration<double> elapsed_time;  // pointcloud callback elapsed time
         int deskew_size;                        // steps taken to deskew (FoV discretization)
         int propagated_size;                    // number of integrated states
 
@@ -170,6 +165,7 @@ class fast_limo::Localizer {
         double get_propagate_time();
 
         // CPU stats
+        void reportDiagnostics();  // Call from the LiDAR callback group.
         void get_cpu_stats(float &comput_time, float &max_comput_time, float &mean_comput_time,
                             float &cpu_cores, float &cpu_load, float &cpu_max_load, float &ram_usage);
 
@@ -208,7 +204,6 @@ class fast_limo::Localizer {
         bool isInRange(PointType& p);
 
         void getCPUinfo();
-        void debugVerbose();
 
     // SINGLETON 
 
